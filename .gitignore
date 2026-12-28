@@ -1,0 +1,5 @@
+node_modules/
+.orca/
+ego-*/
+*.png
+ego-139mail-setup/

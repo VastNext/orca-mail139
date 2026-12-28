@@ -1,0 +1,90 @@
+{
+  "manifestVersion": 2,
+  "id": "mail139",
+  "name": "139 Mail for Orca",
+  "version": "0.1.0",
+  "description": "让 Orca 启动的 agent 像连 Gmail 一样连接 139 邮箱：提供邮件列表、搜索、读取和发送的 MCP 工具，外加一个连接状态面板。",
+  "author": {
+    "name": "FountainChan"
+  },
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.276"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "mail139",
+        "title": "139 Mail",
+        "icon": "file-text",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "mail139.status",
+        "title": "139 Mail: 检查连接状态"
+      },
+      {
+        "id": "mail139.syncCredentials",
+        "title": "139 Mail: 同步授权码到本机凭据文件"
+      }
+    ],
+    "settings": [
+      {
+        "key": "account",
+        "title": "139 邮箱地址",
+        "description": "完整邮箱地址，例如 your_name@139.com",
+        "type": "string",
+        "placeholder": "your_name@139.com"
+      },
+      {
+        "key": "authCode",
+        "title": "IMAP/SMTP 授权码（请填到 Secrets）",
+        "description": "此设置项已由加密 Secrets 接管：用命令面板运行“139 Mail: 保存授权码”输入授权码，不要在这里填写。",
+        "type": "string"
+      },
+      {
+        "key": "imapHost",
+        "title": "IMAP 服务器",
+        "type": "string",
+        "default": "imap.139.com"
+      },
+      {
+        "key": "imapPort",
+        "title": "IMAP 端口",
+        "type": "integer",
+        "default": 993
+      },
+      {
+        "key": "smtpHost",
+        "title": "SMTP 服务器",
+        "type": "string",
+        "default": "smtp.139.com"
+      },
+      {
+        "key": "smtpPort",
+        "title": "SMTP 端口",
+        "type": "integer",
+        "default": 465
+      }
+    ],
+    "mcpServers": [
+      {
+        "name": "mail139",
+        "command": "node",
+        "args": ["mcp/dist/mail139.cjs"]
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "secrets:own" },
+    { "kind": "settings:own" },
+    { "kind": "notifications:show" }
+  ]
+}
