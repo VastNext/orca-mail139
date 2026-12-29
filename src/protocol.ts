@@ -33,6 +33,18 @@ declare module 'orca' {
     'mail.saveAuthCode': { input: { code: string }; output: { ok: boolean; error?: string } }
     /** 保存邮箱地址到插件设置，并同步凭据文件。 */
     'mail.saveAccount': { input: { account: string }; output: { ok: boolean; error?: string } }
+    /** 读取一封邮件的正文。 */
+    'mail.read': {
+      input: { mailbox?: string; uid: number }
+      output: {
+        subject: string
+        from: string
+        date: string | null
+        text: string | null
+        attachments: Array<{ filename: string; contentType?: string; size?: number }>
+        error?: string
+      }
+    }
   }
   interface PluginPanelEvents {
     /** 凭据同步完成后广播，让面板刷新状态。 */

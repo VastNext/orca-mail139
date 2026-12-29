@@ -4,12 +4,17 @@ import {
   atom,
   Badge,
   Button,
+  Code,
   Heading,
   Input,
+  List,
+  ListItem,
   plugin,
   read,
   Row,
+  Separator,
   set,
+  Spinner,
   Stack,
   Text,
   type PanelContext
@@ -31,12 +36,23 @@ interface MessageView {
   seen?: boolean
 }
 
+interface MailBody {
+  uid: number
+  subject: string
+  from: string
+  date: string | null
+  text: string | null
+  attachments: Array<{ filename: string; contentType?: string; size?: number }>
+  loading?: boolean
+}
+
 const status = atom<StatusView | null>(null)
 const messages = atom<MessageView[]>([])
 const accountDraft = atom('accountDraft', '')
 const authCodeDraft = atom('')
 const busy = atom(false)
 const notice = atom<string | null>(null)
+const openBody = atom<MailBody | null>(null)
 
 function refreshStatus(): void {
   void plugin.request('mail.status')
@@ -85,6 +101,34 @@ async function saveAndConnect(): Promise<void> {
     set(notice, String((err as Error).message))
   } finally {
     set(busy, false)
+  }
+}
+
+async function openMessage(uid: number): Promise<void> {
+  const known = read(messages).find((m) => m.uid === uid)
+  set(openBody, {
+    uid,
+    subject: known?.subject ?? '(加载中…)',
+    from: known?.from ?? '',
+    date: known?.date ?? null,
+    text: null,
+    attachments: [],
+    loading: true,
+  })
+  try {
+    const body = await plugin.request('mail.read', { mailbox: 'INBOX', uid })
+    set(openBody, {
+      uid,
+      subject: body.subject,
+      from: body.from,
+      date: body.date,
+      text: body.text ? body.text.slice(0, 8000) : '(无文本正文)',
+      attachments: body.attachments,
+    })
+    if (body.error) set(notice, body.error)
+    refreshStatus()
+  } catch (err) {
+    set(openBody, { uid, subject: '读取失败', from: '', date: null, text: String((err as Error).message), attachments: [] })
   }
 }
 
@@ -191,16 +235,31 @@ export default function Panel() {
       </Row>
       <Stack gap="xs">
         {list.length === 0 && !isBusy ? <Text muted size="xs">暂无邮件或尚未连接成功。</Text> : null}
-        {list.map((message) => (
-          <Row key={String(message.uid)} justify="between" gap="sm">
-            <Stack gap="none">
-              <Text size="sm">{message.seen === false ? '● ' : ''}{message.subject}</Text>
-              <Text muted size="xs">{message.from}</Text>
-            </Stack>
-            <Text muted size="xs">{formatWhen(message.date)}</Text>
-          </Row>
-        ))}
+        <List>
+          {list.map((message) => (
+            <ListItem
+              key={String(message.uid)}
+              title={`${message.seen === false ? '● ' : ''}${message.subject}`}
+              description={`${message.from} · ${formatWhen(message.date)}`}
+              onPress={() => void openMessage(message.uid)}
+              current={read(openBody)?.uid === message.uid}
+            />
+          ))}
+        </List>
       </Stack>
+
+      {read(openBody) ? (
+        <Stack gap="xs">
+          <Separator />
+          {read(openBody)?.loading ? <Spinner label="正在读取正文…" /> : null}
+          <Text size="sm" weight="semibold">{read(openBody)?.subject}</Text>
+          <Text muted size="xs">{read(openBody)?.from}{read(openBody)?.date ? ` · ${formatWhen(read(openBody)?.date ?? null)}` : ''}</Text>
+          <Code block>{read(openBody)?.text?.slice(0, 4000)}</Code>
+          {read(openBody)?.attachments?.length ? (
+            <Text muted size="xs">附件：{read(openBody)?.attachments?.map((a) => a.filename).join('、')}</Text>
+          ) : null}
+        </Stack>
+      ) : null}
     </Stack>
   )
 }

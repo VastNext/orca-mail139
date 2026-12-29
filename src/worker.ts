@@ -285,6 +285,23 @@ export default function activate(orca: OrcaWorkerApi): void {
     return flight
   })
 
+  orca.panels.handle('mail.read', async ({ mailbox, uid }) => {
+    const target = mailbox || 'INBOX'
+    const base = { subject: '', from: '', date: null, text: null, attachments: [] }
+    try {
+      const raw = asRecord(await runCli(['read', '--mailbox', target, '--uid', String(uid)]))
+      return {
+        subject: typeof raw.subject === 'string' ? raw.subject : '(无主题)',
+        from: typeof raw.from === 'string' ? raw.from : '',
+        date: typeof raw.date === 'string' ? raw.date : null,
+        text: typeof raw.text === 'string' ? raw.text : null,
+        attachments: Array.isArray(raw.attachments) ? (raw.attachments as Array<{ filename: string; contentType?: string; size?: number }>) : [],
+      }
+    } catch (err) {
+      return { ...base, error: String((err as Error).message) }
+    }
+  })
+
   orca.panels.handle('mail.sync', async () => syncCredentials())
 
   orca.panels.handle('mail.saveAuthCode', async ({ code }) => {
