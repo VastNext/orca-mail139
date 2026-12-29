@@ -3,3 +3,4 @@ node_modules/
 ego-*/
 *.png
 ego-139mail-setup/
+mcp/dist/meta-out.cjs
