@@ -9,12 +9,14 @@
 //
 // 凭据来源：~/.orca139mail/credentials.json（由插件 worker 从 Orca Secrets 同步，
 // 或用 mail_configure 工具 / configure 子命令直接写入）。
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { z } from 'zod/v4';
+import {
+  ListToolsRequestSchema,
+  CallToolRequestSchema,
+} from '@modelcontextprotocol/sdk/types.js';
 import { ImapFlow } from 'imapflow';
 import nodemailer from 'nodemailer';
-import { simpleParser } from 'mailparser';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -215,16 +217,11 @@ async function readMessage(mailbox, uid) {
       found = msg;
     }
     if (!found) throw new Error(`未找到 uid=${uid} 的邮件（文件夹 ${mailbox}）`);
-    const parsed = await simpleParser(found.source);
+    const parsed = extractMailBody(found.source);
     return {
       ...summarizeMessage(found),
-      text: parsed.text || null,
-      html: parsed.html ? String(parsed.html).slice(0, 200000) : null,
-      attachments: (parsed.attachments || []).map((a) => ({
-        filename: a.filename || '(未命名)',
-        contentType: a.contentType,
-        size: a.size,
-      })),
+      text: parsed.text,
+      attachments: parsed.attachments,
     };
   });
 }
@@ -278,8 +275,160 @@ async function smtpStatus() {
   }
 }
 
-async function sendMail({ to, cc, subject, text, html }) {
-  const creds = readCreds();
+// ---------------------------------------------------------------------------
+// 轻量 MIME 正文提取（零依赖替代 mailparser，覆盖 139 邮箱常见编码）
+// ---------------------------------------------------------------------------
+
+/** 解码 MIME encoded-word（=?charset?B/Q?...?=），用于附件文件名 */
+function decodeEncodedWords(str) {
+  return String(str).replace(/=\?([^?]+)\?([bBqQ])\?([^?]*)\?=/g, (_, charset, enc, data) => {
+    try {
+      const bytes = enc.toUpperCase() === 'B'
+        ? Buffer.from(data, 'base64')
+        : qpToBuffer(data);
+      return decodeBytes(bytes, charset);
+    } catch {
+      return data;
+    }
+  });
+}
+
+/** quoted-printable 字节解码 */
+function qpToBuffer(str) {
+  const bytes = [];
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (ch === '=') {
+      if (str[i + 1] === '\r' || str[i + 1] === '\n') {
+        // 软换行
+        i += str[i + 1] === '\r' && str[i + 2] === '\n' ? 2 : 1;
+        continue;
+      }
+      const hex = str.slice(i + 1, i + 3);
+      if (/^[0-9A-F]{2}$/i.test(hex)) {
+        bytes.push(parseInt(hex, 16));
+        i += 2;
+        continue;
+      }
+    }
+    bytes.push(str.charCodeAt(i) & 0xff);
+  }
+  return Buffer.from(bytes);
+}
+
+/** 按 charset 解码字节（Node 全 ICU 的 TextDecoder 支持 gbk/gb18030/big5 等） */
+function decodeBytes(buf, charset) {
+  const cs = String(charset || 'utf-8').toLowerCase();
+  try {
+    return new TextDecoder(cs).decode(buf);
+  } catch {
+    try {
+      return new TextDecoder('utf-8', { fatal: false }).decode(buf);
+    } catch {
+      return buf.toString('utf8');
+    }
+  }
+}
+
+/** 解析 RFC822 头部（处理折行），返回 { headers, bodyStart } */
+function parseHeaders(buf) {
+  const text = buf.toString('latin1');
+  let headEnd = text.indexOf('\r\n\r\n');
+  let bodyStart = headEnd + 4;
+  if (headEnd === -1) {
+    headEnd = text.indexOf('\n\n');
+    bodyStart = headEnd + 2;
+  }
+  if (headEnd === -1) return { headers: {}, bodyStart: 0 };
+  const headers = {};
+  let current = null;
+  for (const line of text.slice(0, headEnd).split(/\r?\n/)) {
+    if (/^[ \t]/.test(line) && current) headers[current] += ' ' + line.trim();
+    else {
+      const m = line.match(/^([\w-]+):\s*(.*)$/);
+      if (m) {
+        current = m[1].toLowerCase();
+        headers[current] = m[2];
+      }
+    }
+  }
+  return { headers, bodyStart };
+}
+
+/** 剥离 HTML 标签为近似纯文本（仅当邮件只有 text/html 时使用） */
+function htmlToText(html) {
+  return html
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|tr|h[1-6])>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/** 递归提取 text/plain（无则从 text/html 剥标签），同时收集附件 */
+function extractPart(buf, depth, out) {
+  const { headers, bodyStart } = parseHeaders(buf);
+  const contentType = headers['content-type'] || 'text/plain';
+  const disposition = headers['content-disposition'] || '';
+  const body = buf.slice(bodyStart);
+
+  if (/^multipart\//i.test(contentType) && depth < 8) {
+    const boundary = (contentType.match(/boundary="?([^";]+)"?/i) || [])[1];
+    if (boundary) {
+      const parts = body.toString('latin1').split('--' + boundary);
+      for (const part of parts.slice(1)) {
+        if (part.startsWith('--')) break;
+        extractPart(Buffer.from(part.replace(/^\r?\n/, ''), 'latin1'), depth + 1, out);
+      }
+      return;
+    }
+  }
+
+  const isAttachment = /attachment/i.test(disposition) || (/^application\//i.test(contentType) && !/pdf/i.test(contentType));
+  if (isAttachment) {
+    const nameMatch = (disposition + '; ' + contentType).match(/filename\*?=(?:"([^";]+)"|([^;]+))/i);
+    const filename = nameMatch ? (nameMatch[1] || nameMatch[2]).trim() : '(未命名)';
+    out.attachments.push({
+      filename: decodeEncodedWords(filename),
+      contentType: contentType.split(';')[0].trim(),
+      size: body.length,
+    });
+    return;
+  }
+
+  const enc = (headers['content-transfer-encoding'] || '7bit').toLowerCase().trim();
+  let decoded;
+  if (enc === 'base64') decoded = Buffer.from(body.toString('latin1').replace(/\s+/g, ''), 'base64');
+  else if (enc === 'quoted-printable') decoded = qpToBuffer(body.toString('latin1'));
+  else decoded = body;
+
+  const charset = (contentType.match(/charset="?([^";]+)"?/i) || [])[1] || 'utf-8';
+  const text = decodeBytes(decoded, charset);
+
+  if (/^text\/html/i.test(contentType)) out.html = (out.html || '') + text;
+  else if (/^text\/plain/i.test(contentType) || !out.text) out.text = (out.text || '') + text;
+}
+
+/** 从原始 RFC822 源提取 { text, attachments } */
+function extractMailBody(source) {
+  const out = { text: null, html: null, attachments: [] };
+  try {
+    extractPart(source, 0, out);
+  } catch (err) {
+    console.error('[mail139] MIME 解析降级:', String(err?.message || err));
+  }
+  if (!out.text && out.html) out.text = htmlToText(out.html);
+  return { text: out.text, attachments: out.attachments };
+}
+
+async function sendMail({ to, cc, subject, text, html }) {  const creds = readCreds();
   if (!creds) throw new Error(`未配置：缺少凭据文件 ${CREDS_FILE}`);
   const transport = nodemailer.createTransport({
     host: creds.smtp.host,
@@ -304,128 +453,145 @@ async function sendMail({ to, cc, subject, text, html }) {
 }
 
 // ---------------------------------------------------------------------------
-// MCP 工具注册
+// MCP 工具注册（低层 Server API：inputSchema 直接用 JSON Schema，避免引入 zod 的 1MB 体积）
 // ---------------------------------------------------------------------------
 
-const mailboxSchema = z.string().default('INBOX').describe('邮箱文件夹路径，如 INBOX、已发送（用 mail_folders 查看可用值）');
+const TOOL_DEFINITIONS = [
+  {
+    name: 'mail_status',
+    description: '查看 139 邮箱连接状态：IMAP 是否可登录、SMTP 是否可用、收件箱未读数',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'mail_folders',
+    description: '列出 139 邮箱的所有文件夹（收件箱、已发送、草稿箱等）',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'mail_list',
+    description: '列出 139 邮箱某个文件夹的最新邮件（默认收件箱，最新在前）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mailbox: { type: 'string', description: '邮箱文件夹路径，如 INBOX、已发送（用 mail_folders 查看可用值）', default: 'INBOX' },
+        limit: { type: 'integer', minimum: 1, maximum: 50, default: 10, description: '返回条数（1-50）' },
+        unreadOnly: { type: 'boolean', default: false, description: '只看未读' },
+      },
+    },
+  },
+  {
+    name: 'mail_search',
+    description: '在 139 邮箱中搜索邮件（按发件人/收件人/主题/正文的任意组合）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mailbox: { type: 'string', description: '邮箱文件夹路径，默认 INBOX' },
+        from: { type: 'string', description: '发件人包含的关键字' },
+        to: { type: 'string', description: '收件人包含的关键字' },
+        subject: { type: 'string', description: '主题包含的关键字' },
+        body: { type: 'string', description: '正文包含的关键字' },
+        sinceDays: { type: 'integer', minimum: 1, maximum: 365, description: '限定最近 N 天' },
+        limit: { type: 'integer', minimum: 1, maximum: 50, default: 10, description: '返回条数上限' },
+      },
+    },
+  },
+  {
+    name: 'mail_read',
+    description: '读取一封邮件的完整内容（先从 mail_list / mail_search 拿 uid）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mailbox: { type: 'string', description: '邮箱文件夹路径，默认 INBOX' },
+        uid: { type: 'integer', description: '邮件 uid' },
+      },
+      required: ['uid'],
+    },
+  },
+  {
+    name: 'mail_send',
+    description: '通过 139 邮箱发送一封邮件（SMTP）。发出前先向用户确认收件人和内容。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        to: { type: 'string', description: '收件人地址，多个用逗号分隔' },
+        subject: { type: 'string', description: '主题' },
+        text: { type: 'string', description: '纯文本正文' },
+        html: { type: 'string', description: 'HTML 正文（可选）' },
+        cc: { type: 'string', description: '抄送' },
+      },
+      required: ['to', 'subject'],
+    },
+  },
+  {
+    name: 'mail_configure',
+    description: '配置 139 邮箱凭据（写入本机 ~/.orca139mail/credentials.json）。仅在用户明确要求配置邮箱时使用。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        account: { type: 'string', description: '139 邮箱地址或手机号' },
+        authCode: { type: 'string', description: 'IMAP/SMTP 客户端授权码（139 邮箱网页版设置里生成）' },
+        imapHost: { type: 'string' },
+        smtpHost: { type: 'string' },
+      },
+      required: ['account', 'authCode'],
+    },
+  },
+];
+
+async function dispatchTool(name, args) {
+  args = args || {};
+  if (name === 'mail_status') {
+    const [imap, smtp] = await Promise.all([imapStatus(), smtpStatus()]);
+    return { ...credsSummary(), imap, smtp };
+  }
+  if (name === 'mail_folders') return { folders: await listFolders() };
+  if (name === 'mail_list') {
+    const mailbox = args.mailbox || 'INBOX';
+    const limit = Math.min(Math.max(Number(args.limit) || 10, 1), 50);
+    const messages = await listMessages(mailbox, limit, Boolean(args.unreadOnly));
+    return { mailbox, count: messages.length, messages };
+  }
+  if (name === 'mail_search') {
+    const mailbox = args.mailbox || 'INBOX';
+    const limit = Math.min(Math.max(Number(args.limit) || 10, 1), 50);
+    const messages = await searchMessages(mailbox, args, limit);
+    return { mailbox, count: messages.length, messages };
+  }
+  if (name === 'mail_read') {
+    return readMessage(args.mailbox || 'INBOX', Number(args.uid));
+  }
+  if (name === 'mail_send') {
+    return { ok: true, ...(await sendMail(args)) };
+  }
+  if (name === 'mail_configure') {
+    const patch = { account: args.account, authCode: args.authCode };
+    if (args.imapHost) patch.imap = { host: args.imapHost };
+    if (args.smtpHost) patch.smtp = { host: args.smtpHost };
+    const written = writeCreds(patch);
+    resetImap();
+    const status = await imapStatus();
+    return { ok: true, written, imap: status };
+  }
+  throw new Error(`未知工具: ${name}`);
+}
 
 function buildServer() {
-  const server = new McpServer({ name: 'mail139', version: '0.1.0' });
+  const server = new Server({ name: 'mail139', version: '0.1.0' }, { capabilities: { tools: {} } });
 
-  server.registerTool(
-    'mail_status',
-    {
-      description: '查看 139 邮箱连接状态：IMAP 是否可登录、SMTP 是否可用、收件箱未读数',
-      inputSchema: {},
-    },
-    async () => {
-      const [imap, smtp] = await Promise.all([imapStatus(), smtpStatus()]);
-      return { content: [{ type: 'text', text: JSON.stringify({ ...credsSummary(), imap, smtp }, null, 2) }] };
-    },
-  );
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOL_DEFINITIONS }));
 
-  server.registerTool(
-    'mail_folders',
-    {
-      description: '列出 139 邮箱的所有文件夹（收件箱、已发送、草稿箱等）',
-      inputSchema: {},
-    },
-    async () => {
-      const folders = await listFolders();
-      return { content: [{ type: 'text', text: JSON.stringify(folders, null, 2) }] };
-    },
-  );
-
-  server.registerTool(
-    'mail_list',
-    {
-      description: '列出 139 邮箱某个文件夹的最新邮件（默认收件箱，最新在前）',
-      inputSchema: {
-        mailbox: mailboxSchema,
-        limit: z.number().int().min(1).max(50).default(10).describe('返回条数（1-50）'),
-        unreadOnly: z.boolean().default(false).describe('只看未读'),
-      },
-    },
-    async ({ mailbox, limit, unreadOnly }) => {
-      const messages = await listMessages(mailbox, limit, unreadOnly);
-      return { content: [{ type: 'text', text: JSON.stringify({ mailbox, count: messages.length, messages }, null, 2) }] };
-    },
-  );
-
-  server.registerTool(
-    'mail_search',
-    {
-      description: '在 139 邮箱中搜索邮件（按发件人/收件人/主题/正文的任意组合）',
-      inputSchema: {
-        mailbox: mailboxSchema,
-        from: z.string().optional().describe('发件人包含的关键字'),
-        to: z.string().optional().describe('收件人包含的关键字'),
-        subject: z.string().optional().describe('主题包含的关键字'),
-        body: z.string().optional().describe('正文包含的关键字'),
-        sinceDays: z.number().int().min(1).max(365).optional().describe('限定最近 N 天'),
-        limit: z.number().int().min(1).max(50).default(10).describe('返回条数上限'),
-      },
-    },
-    async ({ mailbox, limit, ...criteria }) => {
-      const messages = await searchMessages(mailbox, criteria, limit);
-      return { content: [{ type: 'text', text: JSON.stringify({ mailbox, count: messages.length, messages }, null, 2) }] };
-    },
-  );
-
-  server.registerTool(
-    'mail_read',
-    {
-      description: '读取一封邮件的完整内容（先从 mail_list / mail_search 拿 uid）',
-      inputSchema: {
-        mailbox: mailboxSchema,
-        uid: z.number().int().describe('邮件 uid'),
-      },
-    },
-    async ({ mailbox, uid }) => {
-      const message = await readMessage(mailbox, uid);
-      return { content: [{ type: 'text', text: JSON.stringify(message, null, 2) }] };
-    },
-  );
-
-  server.registerTool(
-    'mail_send',
-    {
-      description: '通过 139 邮箱发送一封邮件（SMTP）。发出前先向用户确认收件人和内容。',
-      inputSchema: {
-        to: z.string().describe('收件人地址，多个用逗号分隔'),
-        subject: z.string().describe('主题'),
-        text: z.string().optional().describe('纯文本正文'),
-        html: z.string().optional().describe('HTML 正文（可选，与 text 二选一或同时给）'),
-        cc: z.string().optional().describe('抄送'),
-      },
-    },
-    async (args) => {
-      const result = await sendMail(args);
-      return { content: [{ type: 'text', text: JSON.stringify({ ok: true, ...result }, null, 2) }] };
-    },
-  );
-
-  server.registerTool(
-    'mail_configure',
-    {
-      description: '配置 139 邮箱凭据（写入本机 ~/.orca139mail/credentials.json）。仅在用户明确要求配置邮箱时使用。',
-      inputSchema: {
-        account: z.string().describe('139 邮箱地址或手机号'),
-        authCode: z.string().describe('IMAP/SMTP 客户端授权码（139 邮箱网页版设置里生成）'),
-        imapHost: z.string().optional(),
-        smtpHost: z.string().optional(),
-      },
-    },
-    async ({ account, authCode, imapHost, smtpHost }) => {
-      const patch = { account, authCode };
-      if (imapHost) patch.imap = { host: imapHost };
-      if (smtpHost) patch.smtp = { host: smtpHost };
-      const written = writeCreds(patch);
-      resetImap();
-      const status = await imapStatus();
-      return { content: [{ type: 'text', text: JSON.stringify({ ok: true, written, imap: status }, null, 2) }] };
-    },
-  );
+  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    const { name, arguments: args } = request.params;
+    try {
+      const result = await dispatchTool(name, args);
+      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+    } catch (err) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `mail139 错误：${String(err?.message || err)}\n\n提示：如提示未配置，请先在 Orca 侧栏 139 Mail 面板保存邮箱地址与授权码。` }],
+      };
+    }
+  });
 
   return server;
 }
