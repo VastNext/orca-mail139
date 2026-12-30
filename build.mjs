@@ -12,6 +12,16 @@ const depsDir = path.join(here, '..', 'mail139-build', 'node_modules')
 // esbuild 本体也装在插件外的依赖目录里，用 createRequire 定位
 const { build } = createRequire(path.join(depsDir, 'esbuild', 'package.json'))('esbuild')
 
+// 把 MCP SDK 拖进来的未使用依赖（ajv/ip-address 及其子路径）替换为空模块，
+// 省约 330KB；本插件的工具 schema 校验不经过这两者。
+const stubUnusedDeps = {
+  name: 'stub-unused-deps',
+  setup(b) {
+    const stub = path.join(here, 'mcp', 'stub.js')
+    b.onResolve({ filter: /^(ajv|ajv-formats|ip-address)(\/.*)?$/ }, () => ({ path: stub }))
+  },
+}
+
 await build({
   entryPoints: ['mcp/server.mjs'],
   bundle: true,
@@ -24,4 +34,5 @@ await build({
   legalComments: 'none',
   logLevel: 'info',
   nodePaths: [depsDir],
+  plugins: [stubUnusedDeps],
 })
