@@ -9,17 +9,12 @@
 //
 // 凭据来源：~/.orca139mail/credentials.json（由插件 worker 从 Orca Secrets 同步，
 // 或用 mail_configure 工具 / configure 子命令直接写入）。
-import { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import {
-  ListToolsRequestSchema,
-  CallToolRequestSchema,
-} from '@modelcontextprotocol/sdk/types.js';
 import { ImapFlow } from 'imapflow';
 import tls from 'node:tls';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import readline from 'node:readline';
 
 // 139 邮箱是国内直连服务：剥离代理类环境变量（如 Clash 的 ALL_PROXY/HTTPS_PROXY），
 // 否则本机代理会把 IMAP/SMTP 的非 HTTP 端口连接挂死。
@@ -682,25 +677,68 @@ async function dispatchTool(name, args) {
   throw new Error(`未知工具: ${name}`);
 }
 
-function buildServer() {
-  const server = new Server({ name: 'mail139', version: '0.1.0' }, { capabilities: { tools: {} } });
+// ---------------------------------------------------------------------------
+// MCP stdio 服务器（手写 JSON-RPC，行分隔帧；替代 MCP SDK 省 ~580KB）
+// ---------------------------------------------------------------------------
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOL_DEFINITIONS }));
+const PROTOCOL_VERSION = '2024-11-05';
 
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const { name, arguments: args } = request.params;
+function mcpSend(msg) {
+  process.stdout.write(JSON.stringify(msg) + '\n');
+}
+
+function mcpRespond(id, result) {
+  mcpSend({ jsonrpc: '2.0', id, result });
+}
+
+function mcpRespondError(id, code, message) {
+  mcpSend({ jsonrpc: '2.0', id, error: { code, message } });
+}
+
+function mcpServe() {
+  const rl = readline.createInterface({ input: process.stdin, terminal: false });
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    let msg;
     try {
-      const result = await dispatchTool(name, args);
-      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
-    } catch (err) {
-      return {
-        isError: true,
-        content: [{ type: 'text', text: `mail139 错误：${String(err?.message || err)}\n\n提示：如提示未配置，请先在 Orca 侧栏 139 Mail 面板保存邮箱地址与授权码。` }],
-      };
+      msg = JSON.parse(line);
+    } catch {
+      return;
     }
+    const { id, method, params } = msg;
+    if (method === 'initialize') {
+      mcpRespond(id, {
+        protocolVersion: PROTOCOL_VERSION,
+        capabilities: { tools: {} },
+        serverInfo: { name: 'mail139', version: '0.1.0' },
+      });
+      return;
+    }
+    if (method === 'notifications/initialized' || method === 'notifications/cancelled') return;
+    if (method === 'tools/list') {
+      mcpRespond(id, { tools: TOOL_DEFINITIONS });
+      return;
+    }
+    if (method === 'tools/call') {
+      const { name, arguments: args } = params || {};
+      dispatchTool(name, args)
+        .then((result) => mcpRespond(id, { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] }))
+        .catch((err) =>
+          mcpRespond(id, {
+            content: [{ type: 'text', text: `mail139 错误：${String(err?.message || err)}\n\n提示：如提示未配置，请先在 Orca 侧栏 139 Mail 面板保存邮箱地址与授权码。` }],
+            isError: true,
+          }),
+        );
+      return;
+    }
+    if (id !== undefined) mcpRespondError(id, -32601, `Method not found: ${method}`);
   });
+  rl.on('close', () => process.exit(0));
+  console.error('[mail139] MCP server ready on stdio');
+}
 
-  return server;
+function buildServer() {
+  // 保留空实现以兼容旧引用；MCP stdio 走 mcpServe()
 }
 
 // ---------------------------------------------------------------------------
@@ -826,9 +864,7 @@ async function main() {
   }
 
   // MCP stdio 模式：stdout 是协议通道，一切日志只走 stderr
-  const server = buildServer();
-  await server.connect(new StdioServerTransport());
-  console.error('[mail139] MCP server ready on stdio');
+  mcpServe();
 }
 
 main().catch((err) => {
