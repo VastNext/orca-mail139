@@ -16,7 +16,7 @@ import {
   CallToolRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { ImapFlow } from 'imapflow';
-import nodemailer from 'nodemailer';
+import tls from 'node:tls';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -255,23 +255,80 @@ async function imapStatus() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 轻量 SMTP 客户端（零依赖替代 nodemailer：隐式 TLS 465 + AUTH LOGIN）
+// ---------------------------------------------------------------------------
+
+const SMTP_TIMEOUT_MS = 30_000;
+
+/** 读一条完整的 SMTP 响应（多行以 "NNN " 行结束） */
+function smtpRead(sock) {
+  return new Promise((resolve, reject) => {
+    let buf = '';
+    const finish = (fn, value) => {
+      sock.removeListener('data', onData);
+      clearTimeout(timer);
+      fn(value);
+    };
+    const onData = (chunk) => {
+      buf += chunk.toString('utf8');
+      const lines = buf.split(/\r?\n/);
+      // 找最后一个状态码行（"NNN " 表示响应结束；"NNN-" 还在继续）
+      for (let i = lines.length - 2; i >= 0; i--) {
+        const m = lines[i].match(/^(\d{3})[ ]/);
+        if (m) {
+          const rest = lines.slice(i).join('\r\n');
+          if (/\r?\n$/.test(buf)) finish(resolve, { code: Number(m[1]), text: rest.replace(/\r?\n$/, '') });
+          return;
+        }
+      }
+    };
+    const timer = setTimeout(() => finish(reject, new Error(`SMTP 响应超时（${SMTP_TIMEOUT_MS}ms）`)), SMTP_TIMEOUT_MS);
+    sock.on('data', onData);
+    sock.once('error', (err) => finish(reject, err));
+  });
+}
+
+async function smtpCommand(sock, line) {
+  sock.write(line + '\r\n');
+  const resp = await smtpRead(sock);
+  if (resp.code >= 500) throw new Error(`SMTP ${resp.code}: ${resp.text.split(/\r?\n/)[0]}`);
+  return resp;
+}
+
+/** 建立 TLS SMTP 会话并完成 EHLO + AUTH LOGIN；返回 socket（已登录） */
+async function smtpConnect(host, port, user, pass) {
+  const sock = tls.connect({ host, port, servername: host });
+  sock.setTimeout(SMTP_TIMEOUT_MS);
+  sock.once('timeout', () => sock.destroy(new Error('SMTP 连接超时')));
+  const greeting = await smtpRead(sock); // 220 服务问候
+  if (greeting.code !== 220) throw new Error(`SMTP 问候异常: ${greeting.code}`);
+  await smtpCommand(sock, 'EHLO orca-mail139.local');
+  const auth1 = await smtpCommand(sock, 'AUTH LOGIN');
+  if (auth1.code !== 334) throw new Error(`服务器不支持 AUTH LOGIN: ${auth1.code}`);
+  const auth2 = await smtpCommand(sock, Buffer.from(user).toString('base64'));
+  if (auth2.code !== 334) throw new Error(`SMTP 用户名被拒: ${auth2.code} ${auth2.text.slice(-60)}`);
+  const auth3 = await smtpCommand(sock, Buffer.from(pass).toString('base64'));
+  if (auth3.code !== 235) throw new Error(`SMTP 授权码被拒（${auth3.code}）：请确认授权码有效`);
+  return sock;
+}
+
 async function smtpStatus() {
   const creds = readCreds();
   if (!creds) return { ok: false, error: '未配置凭据' };
-  const transport = nodemailer.createTransport({
-    host: creds.smtp.host,
-    port: Number(creds.smtp.port) || 465,
-    secure: true,
-    auth: { user: creds.account, pass: creds.authCode },
-    connectionTimeout: 20000,
-  });
+  let sock;
   try {
-    await transport.verify();
+    sock = await smtpConnect(creds.smtp.host, Number(creds.smtp.port) || 465, creds.account, creds.authCode);
+    await smtpCommand(sock, 'QUIT');
     return { ok: true };
   } catch (err) {
     return { ok: false, error: String(err?.message || err) };
   } finally {
-    transport.close();
+    try {
+      sock?.end();
+    } catch {
+      // 已断开则忽略
+    }
   }
 }
 
@@ -428,27 +485,77 @@ function extractMailBody(source) {
   return { text: out.text, attachments: out.attachments };
 }
 
-async function sendMail({ to, cc, subject, text, html }) {  const creds = readCreds();
+/** RFC822 邮件构造：主题 encoded-word，正文 base64（UTF-8），支持纯文本与 HTML */
+function buildMimeMessage({ from, toList, ccList, subject, text, html }) {
+  const subjectHeader = /[^\x20-\x7e]/.test(subject)
+    ? `=?UTF-8?B?${Buffer.from(subject, 'utf8').toString('base64')}?=`
+    : subject;
+  const lines = [
+    `From: ${from}`,
+    `To: ${toList.join(', ')}`,
+  ];
+  if (ccList.length) lines.push(`Cc: ${ccList.join(', ')}`);
+  lines.push(`Subject: ${subjectHeader}`);
+  lines.push('Date: ' + new Date().toUTCString());
+  lines.push('MIME-Version: 1.0');
+  lines.push(`Message-ID: <${Date.now()}.${Math.random().toString(36).slice(2)}@orca-mail139.local>`);
+
+  if (html && !text) {
+    lines.push('Content-Type: text/html; charset=UTF-8');
+    lines.push('Content-Transfer-Encoding: base64');
+    lines.push('');
+    lines.push(Buffer.from(html, 'utf8').toString('base64').replace(/(.{76})/g, '$1\r\n'));
+  } else {
+    lines.push('Content-Type: text/plain; charset=UTF-8');
+    lines.push('Content-Transfer-Encoding: base64');
+    lines.push('');
+    const body = (text || html || '').replace(/\r\n/g, '\n');
+    lines.push(Buffer.from(body, 'utf8').toString('base64').replace(/(.{76})/g, '$1\r\n'));
+  }
+  // SMTP DATA 中的行首点转义（..）
+  return lines.join('\r\n').replace(/(^|\r\n)\./g, '$1..');
+}
+
+function parseAddresses(value) {
+  return String(value)
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((s) => (s.match(/<([^>]+)>/) || [null, s])[1])
+    .filter(Boolean);
+}
+
+async function sendMail({ to, cc, subject, text, html }) {
+  const creds = readCreds();
   if (!creds) throw new Error(`未配置：缺少凭据文件 ${CREDS_FILE}`);
-  const transport = nodemailer.createTransport({
-    host: creds.smtp.host,
-    port: Number(creds.smtp.port) || 465,
-    secure: true,
-    auth: { user: creds.account, pass: creds.authCode },
-    connectionTimeout: 30000,
-  });
+  if (!to) throw new Error('缺少收件人（to）');
+  const toList = parseAddresses(to);
+  const ccList = cc ? parseAddresses(cc) : [];
+  if (!toList.length) throw new Error('收件人地址无效');
+
+  let sock;
   try {
-    const info = await transport.sendMail({
-      from: creds.account,
-      to,
-      cc: cc || undefined,
-      subject,
-      text: text || undefined,
-      html: html || undefined,
-    });
-    return { messageId: info.messageId, accepted: info.accepted, rejected: info.rejected };
+    sock = await smtpConnect(creds.smtp.host, Number(creds.smtp.port) || 465, creds.account, creds.authCode);
+    await smtpCommand(sock, `MAIL FROM:<${creds.account}>`);
+    const accepted = [];
+    for (const rcpt of [...toList, ...ccList]) {
+      const resp = await smtpCommand(sock, `RCPT TO:<${rcpt}>`);
+      if (resp.code === 250 || resp.code === 251) accepted.push(rcpt);
+    }
+    const rejected = [...toList, ...ccList].filter((r) => !accepted.includes(r));
+    if (!accepted.length) throw new Error('所有收件人均被服务器拒绝');
+    await smtpCommand(sock, 'DATA');
+    const mime = buildMimeMessage({ from: creds.account, toList, ccList, subject, text, html });
+    const dataResp = await smtpCommand(sock, mime + '\r\n.');
+    if (dataResp.code !== 250) throw new Error(`发送被拒: ${dataResp.code} ${dataResp.text.slice(0, 100)}`);
+    await smtpCommand(sock, 'QUIT');
+    return { messageId: `<${Date.now()}@orca-mail139.local>`, accepted, rejected };
   } finally {
-    transport.close();
+    try {
+      sock?.end();
+    } catch {
+      // 已断开则忽略
+    }
   }
 }
 
