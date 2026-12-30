@@ -18,7 +18,15 @@ const stubUnusedDeps = {
   name: 'stub-unused-deps',
   setup(b) {
     const stub = path.join(here, 'mcp', 'stub.js')
-    b.onResolve({ filter: /^(ajv|ajv-formats|ip-address)(\/.*)?$/ }, () => ({ path: stub }))
+    // ajv/ajv-formats/ip-address：MCP SDK 未使用的校验依赖
+    // pino 家族 + socks 家族：imapflow 的日志与 SOCKS 代理支持，
+    // 本插件 logger:false 且不用代理选项，运行时不触达这些模块
+    b.onResolve(
+      {
+        filter: /^(ajv|ajv-formats|ip-address|pino|sonic-boom|thread-stream|@pinojs|quick-format-unescaped|safe-stable-stringify|atomic-sleep|on-exit-leak-free|socks|smart-buffer)(\/.*)?$/,
+      },
+      () => ({ path: stub }),
+    )
   },
 }
 

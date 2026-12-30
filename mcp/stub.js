@@ -20,5 +20,13 @@ function makeChain() {
 }
 
 export default makeChain()
+// 已知具名导入（socks/pino 等被 stub 的模块的导出名）；遇到新名字时在此补充
+export const SocksClient = makeChain()
+export const socksDispatcher = makeChain()
+export const pino = makeChain()
+export const destination = makeChain()
+export const transport = makeChain()
+export const multistream = makeChain()
+export const stdTimeFunctions = makeChain()
 export const Ajv = makeChain()
 export const default_1 = makeChain()
