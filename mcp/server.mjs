@@ -8,7 +8,7 @@
 //   node mail139.cjs configure --account a@139.com --auth-code XXX → 写凭据
 //
 // 凭据来源：~/.orca139mail/credentials.json（由插件 worker 从 Orca Secrets 同步，
-// 或用 mail_configure 工具 / configure 子命令直接写入）。
+// 或由用户在 Orca 侧栏 139 Mail 面板保存授权码 / configure 子命令直接写入）。
 import { ImapFlow } from 'imapflow';
 import tls from 'node:tls';
 import fs from 'node:fs';
@@ -102,7 +102,7 @@ function imapConfig(creds) {
 
 async function getImap() {
   const creds = readCreds();
-  if (!creds) throw new Error(`未配置：缺少凭据文件 ${CREDS_FILE}。请先在插件面板保存授权码，或调用 mail_configure 工具。`);
+  if (!creds) throw new Error(`未配置：缺少凭据文件 ${CREDS_FILE}。请先在 Orca 侧栏 139 Mail 面板保存授权码。`);
   if (imapClient?.usable) return { client: imapClient, creds };
   if (imapConnecting) return imapConnecting;
   imapConnecting = (async () => {
@@ -624,20 +624,6 @@ const TOOL_DEFINITIONS = [
       required: ['to', 'subject'],
     },
   },
-  {
-    name: 'mail_configure',
-    description: '配置 139 邮箱凭据（写入本机 ~/.orca139mail/credentials.json）。仅在用户明确要求配置邮箱时使用。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        account: { type: 'string', description: '139 邮箱地址或手机号' },
-        authCode: { type: 'string', description: 'IMAP/SMTP 客户端授权码（139 邮箱网页版设置里生成）' },
-        imapHost: { type: 'string' },
-        smtpHost: { type: 'string' },
-      },
-      required: ['account', 'authCode'],
-    },
-  },
 ];
 
 async function dispatchTool(name, args) {
@@ -665,15 +651,9 @@ async function dispatchTool(name, args) {
   if (name === 'mail_send') {
     return { ok: true, ...(await sendMail(args)) };
   }
-  if (name === 'mail_configure') {
-    const patch = { account: args.account, authCode: args.authCode };
-    if (args.imapHost) patch.imap = { host: args.imapHost };
-    if (args.smtpHost) patch.smtp = { host: args.smtpHost };
-    const written = writeCreds(patch);
-    resetImap();
-    const status = await imapStatus();
-    return { ok: true, written, imap: status };
-  }
+  // mail_configure 已按目录审核要求移除：凭据与服务器配置只保留在
+  // 用户控制的 Orca 面板/设置里，防止 agent 读到恶意邮件正文后被
+  // prompt-injection 诱导改写凭据指向攻击者的服务器。
   throw new Error(`未知工具: ${name}`);
 }
 

@@ -33,6 +33,8 @@ declare module 'orca' {
     'mail.saveAuthCode': { input: { code: string }; output: { ok: boolean; error?: string } }
     /** 保存邮箱地址到插件设置，并同步凭据文件。 */
     'mail.saveAccount': { input: { account: string }; output: { ok: boolean; error?: string } }
+    /** 清除凭据：删除加密 Secrets 与本机凭据文件，断开连接。 */
+    'mail.clearCredentials': { output: { ok: boolean; error?: string } }
     /** 读取一封邮件的正文。 */
     'mail.read': {
       input: { mailbox?: string; uid: number }

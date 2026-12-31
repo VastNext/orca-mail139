@@ -215,7 +215,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           port: asPort((settings as Record<string, unknown>).smtpPort, 465),
         },
       }
-      fs.mkdirSync(CREDS_DIR, { recursive: true })
+      fs.mkdirSync(CREDS_DIR, { recursive: true, mode: 0o700 })
       fs.writeFileSync(CREDS_FILE, JSON.stringify(creds, null, 2), { mode: 0o600 })
       orca.panels.post('mail.changed', { reason: 'sync' })
       return { ok: true, path: CREDS_FILE }
@@ -329,6 +329,21 @@ export default function activate(orca: OrcaWorkerApi): void {
     const sync = await syncCredentials()
     orca.panels.post('mail.changed', { reason: 'sync' })
     return sync
+  })
+
+  orca.panels.handle('mail.clearCredentials', async () => {
+    try {
+      await orca.secrets.delete('authCode')
+    } catch {
+      // secrets 不存在时忽略
+    }
+    try {
+      fs.rmSync(CREDS_FILE, { force: true })
+    } catch {
+      // 文件不存在时忽略
+    }
+    orca.panels.post('mail.changed', { reason: 'sync' })
+    return { ok: true }
   })
 
   // ---- 命令面板 ----

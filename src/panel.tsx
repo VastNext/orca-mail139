@@ -143,6 +143,24 @@ async function syncCredentials(): Promise<void> {
   }
 }
 
+async function clearCredentials(): Promise<void> {
+  set(busy, true)
+  try {
+    const answer = await plugin.request('mail.clearCredentials')
+    if (answer.ok) {
+      set(notice, '凭据已清除（授权码与本机凭据文件已删除）')
+      set(messages, [])
+      refreshStatus()
+    } else {
+      set(notice, `清除失败：${answer.error ?? '未知原因'}`)
+    }
+  } catch (err) {
+    set(notice, String((err as Error).message))
+  } finally {
+    set(busy, false)
+  }
+}
+
 function formatWhen(iso: string | null): string {
   if (!iso) return ''
   const date = new Date(iso)
@@ -220,6 +238,7 @@ export default function Panel() {
           <Button onPress={() => void saveAndConnect()} disabled={isBusy}>保存并连接</Button>
           <Button variant="ghost" onPress={() => void syncCredentials()} disabled={isBusy}>重新同步凭据</Button>
           <Button variant="ghost" onPress={() => refreshStatus()} disabled={isBusy}>刷新状态</Button>
+          <Button variant="ghost" tone="danger" onPress={() => void clearCredentials()} disabled={isBusy}>清除凭据</Button>
         </Row>
         <Text muted size="xs">
           授权码获取：mail.139.com → 设置 → 账号与安全 → 开启 IMAP/SMTP 服务并生成客户端授权码。
