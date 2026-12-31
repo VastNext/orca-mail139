@@ -70,7 +70,7 @@ function writeCreds(patch) {
   }
   next.imap = { ...DEFAULTS.imap, ...(current.imap || {}), ...(patch.imap || {}) };
   next.smtp = { ...DEFAULTS.smtp, ...(current.smtp || {}), ...(patch.smtp || {}) };
-  fs.mkdirSync(CREDS_DIR, { recursive: true });
+  fs.mkdirSync(CREDS_DIR, { recursive: true, mode: 0o700 });
   fs.writeFileSync(CREDS_FILE, JSON.stringify(next, null, 2), { mode: 0o600 });
   return CREDS_FILE;
 }

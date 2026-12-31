@@ -1,4 +1,3 @@
-"use strict";
 var __create = Object.create;
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -28577,7 +28576,7 @@ function writeCreds(patch) {
   }
   next.imap = { ...DEFAULTS.imap, ...current.imap || {}, ...patch.imap || {} };
   next.smtp = { ...DEFAULTS.smtp, ...current.smtp || {}, ...patch.smtp || {} };
-  import_node_fs.default.mkdirSync(CREDS_DIR, { recursive: true });
+  import_node_fs.default.mkdirSync(CREDS_DIR, { recursive: true, mode: 448 });
   import_node_fs.default.writeFileSync(CREDS_FILE, JSON.stringify(next, null, 2), { mode: 384 });
   return CREDS_FILE;
 }

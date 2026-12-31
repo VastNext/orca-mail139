@@ -44,7 +44,6 @@ node build.mjs
 - `mail_search`：按发件人、主题、正文等搜索
 - `mail_read`：按 uid 读取完整正文
 - `mail_send`：SMTP 发信（先向用户确认）
-- `mail_configure`：直接写凭据（兜底，通常用面板保存）
 
 ## 安装与配置
 
